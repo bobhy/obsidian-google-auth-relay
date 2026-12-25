@@ -2,6 +2,7 @@ import { Env } from './types';
 import { redirectPage, errorPage } from './html';
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const HKDF_INFO = 'vaultshare-oauth-v2';
 
 interface AppConfig {
 	redirectBase: string;
@@ -9,8 +10,8 @@ interface AppConfig {
 }
 
 const ALLOWED_APPS: Record<string, AppConfig> = {
-	'vault-share': {
-		redirectBase: 'obsidian://vault-share-auth',
+	vaultshare: {
+		redirectBase: 'obsidian://vaultshare-auth',
 		displayName: 'Obsidian',
 	},
 };
@@ -25,6 +26,7 @@ interface TokenResponse {
 interface StatePayload {
 	app: string;
 	nonce: string;
+	pub: string;
 }
 
 function htmlResponse(body: string, status = 200): Response {
@@ -34,24 +36,76 @@ function htmlResponse(body: string, status = 200): Response {
 	});
 }
 
-function parseState(raw: string): StatePayload | null {
-	try {
-		const json = JSON.parse(atob(raw));
-		if (typeof json.app === 'string' && typeof json.nonce === 'string') {
-			return json as StatePayload;
-		}
-	} catch {
-		// invalid base64 or JSON
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+	return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+export function base64UrlEncode(bytes: Uint8Array): string {
+	let bin = '';
+	for (let i = 0; i < bytes.length; i++) {
+		bin += String.fromCharCode(bytes[i]);
 	}
-	return null;
+	return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+export function base64UrlDecode(raw: string): Uint8Array | null {
+	if (!raw || !/^[A-Za-z0-9_-]+=*$/.test(raw)) {
+		return null;
+	}
+	const unpadded = raw.replace(/=+$/g, '');
+	if (unpadded.length % 4 === 1) {
+		return null;
+	}
+	const padded = unpadded.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (unpadded.length % 4)) % 4);
+	try {
+		const bin = atob(padded);
+		const out = new Uint8Array(bin.length);
+		for (let i = 0; i < bin.length; i++) {
+			out[i] = bin.charCodeAt(i);
+		}
+		return out;
+	} catch {
+		return null;
+	}
+}
+
+export function parseState(raw: string): StatePayload | null {
+	const bytes = base64UrlDecode(raw);
+	if (!bytes) {
+		return null;
+	}
+	try {
+		const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
+		const json: unknown = JSON.parse(text);
+		if (!json || typeof json !== 'object') {
+			return null;
+		}
+		const rec = json as Record<string, unknown>;
+		if (
+			typeof rec.app !== 'string' ||
+			typeof rec.nonce !== 'string' ||
+			rec.nonce.length === 0 ||
+			typeof rec.pub !== 'string'
+		) {
+			return null;
+		}
+		const pubBytes = base64UrlDecode(rec.pub);
+		if (!pubBytes || pubBytes.length !== 65 || pubBytes[0] !== 0x04) {
+			return null;
+		}
+		return { app: rec.app, nonce: rec.nonce, pub: rec.pub };
+	} catch {
+		return null;
+	}
 }
 
 export async function handleCallback(request: Request, env: Env): Promise<Response> {
 	const url = new URL(request.url);
-	const code = url.searchParams.get('code');
 	const stateRaw = url.searchParams.get('state');
+	const oauthError = url.searchParams.get('error');
+	const code = url.searchParams.get('code');
 
-	if (!code || !stateRaw) {
+	if (!stateRaw) {
 		return htmlResponse(errorPage('Missing authentication parameters.'), 400);
 	}
 
@@ -63,6 +117,42 @@ export async function handleCallback(request: Request, env: Env): Promise<Respon
 	const appConfig = ALLOWED_APPS[state.app];
 	if (!appConfig) {
 		return htmlResponse(errorPage('Unknown app.'), 400);
+	}
+
+	if (oauthError) {
+		const errParams = new URLSearchParams({
+			error: oauthError,
+			state: stateRaw,
+		});
+		const errDesc = url.searchParams.get('error_description');
+		if (errDesc) {
+			errParams.set('error_description', errDesc);
+		}
+		return htmlResponse(
+			redirectPage(`${appConfig.redirectBase}?${errParams.toString()}`, appConfig.displayName),
+		);
+	}
+
+	if (!code) {
+		return htmlResponse(errorPage('Missing authentication parameters.'), 400);
+	}
+
+	const clientPubBytes = base64UrlDecode(state.pub);
+	if (!clientPubBytes || clientPubBytes.length !== 65 || clientPubBytes[0] !== 0x04) {
+		return htmlResponse(errorPage('Invalid client public key.'), 400);
+	}
+
+	let clientPubKey: CryptoKey;
+	try {
+		clientPubKey = await crypto.subtle.importKey(
+			'raw',
+			toArrayBuffer(clientPubBytes),
+			{ name: 'ECDH', namedCurve: 'P-256' },
+			false,
+			[],
+		);
+	} catch {
+		return htmlResponse(errorPage('Invalid client public key.'), 400);
 	}
 
 	const tokenParams = new URLSearchParams({
@@ -87,15 +177,56 @@ export async function handleCallback(request: Request, env: Env): Promise<Respon
 	}
 
 	const tokens: TokenResponse = await tokenRes.json();
+	if (!tokens.refresh_token) {
+		const missingParams = new URLSearchParams({
+			error: 'missing_refresh_token',
+			state: stateRaw,
+		});
+		return htmlResponse(
+			redirectPage(`${appConfig.redirectBase}?${missingParams.toString()}`, appConfig.displayName),
+		);
+	}
+
+	const serverKeyPair = await crypto.subtle.generateKey(
+		{ name: 'ECDH', namedCurve: 'P-256' },
+		true,
+		['deriveBits'],
+	) as CryptoKeyPair;
+	const serverPubRaw = await crypto.subtle.exportKey('raw', serverKeyPair.publicKey) as ArrayBuffer;
+	const ecdhParams = { name: 'ECDH', public: clientPubKey } as unknown as SubtleCryptoDeriveKeyAlgorithm;
+	const sharedBits = await crypto.subtle.deriveBits(
+		ecdhParams,
+		serverKeyPair.privateKey,
+		256,
+	);
+	const hkdfKey = await crypto.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
+	const aesKey = await crypto.subtle.deriveKey(
+		{
+			name: 'HKDF',
+			hash: 'SHA-256',
+			salt: new Uint8Array(0),
+			info: toArrayBuffer(new TextEncoder().encode(HKDF_INFO)),
+		},
+		hkdfKey,
+		{ name: 'AES-GCM', length: 256 },
+		false,
+		['encrypt'],
+	);
+	const iv = crypto.getRandomValues(new Uint8Array(12));
+	const aad = new TextEncoder().encode(stateRaw);
+	const plaintext = new TextEncoder().encode(tokens.refresh_token);
+	const ct = await crypto.subtle.encrypt(
+		{ name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(aad) },
+		aesKey,
+		toArrayBuffer(plaintext),
+	);
 
 	const callbackParams = new URLSearchParams({
-		access_token: tokens.access_token,
-		expires_in: String(tokens.expires_in),
 		state: stateRaw,
+		srv_pub: base64UrlEncode(new Uint8Array(serverPubRaw)),
+		iv: base64UrlEncode(iv),
+		ct: base64UrlEncode(new Uint8Array(ct)),
 	});
-	if (tokens.refresh_token) {
-		callbackParams.set('refresh_token', tokens.refresh_token);
-	}
 
 	const callbackUri = `${appConfig.redirectBase}?${callbackParams.toString()}`;
 	return htmlResponse(redirectPage(callbackUri, appConfig.displayName));
